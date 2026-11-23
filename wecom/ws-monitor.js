@@ -2273,9 +2273,9 @@ async function processWsMessage({
     // there is no explicit binding, but the account's agentId points to the
     // actual parent agent whose properties the dynamic agent should inherit.
     const baseAgentId = account.config.agentId || routeAgentId;
-    await ensureDynamicAgentListed(dynamicAgentId, account.config.workspaceTemplate, baseAgentId, {
-      persistToConfig: account.config.dynamicAgents?.persistToConfig === true,
-    });
+    // Prepared model runtimes are published from the Gateway's persisted agent
+    // configuration, so a new dynamic agent must be persisted before dispatch.
+    await ensureDynamicAgentListed(dynamicAgentId, account.config.workspaceTemplate, baseAgentId);
     route.sessionKey = route.sessionKey.replace(`agent:${routeAgentId}:`, `agent:${dynamicAgentId}:`);
     route.agentId = dynamicAgentId;
   }
