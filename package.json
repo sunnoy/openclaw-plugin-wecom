@@ -47,6 +47,13 @@
         "install": {
             "defaultChoice": "npm",
             "npmSpec": "@sunnoy/wecom"
+        },
+        "compat": {
+            "pluginApi": ">=2026.3.23-2",
+            "minGatewayVersion": ">=2026.3.23-2"
+        },
+        "build": {
+            "openclawVersion": "2026.3.23-2"
         }
     },
     "keywords": [
