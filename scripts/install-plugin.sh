@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-HOST="ali-ai"
+HOST="your-host"
 REMOTE_PLUGIN_DIR="/root/.openclaw/extensions/wecom"
 REMOTE_SKILLS_DIR="/data/openclaw/skills"
 RESTART_GATEWAY=1
@@ -10,14 +10,12 @@ DRY_RUN=0
 INSTALL_DEPS=1
 
 SUPPORTED_SKILLS=(
-  wecom-doc-manager
-  wecom-preflight
-  wecom-smartsheet-data
-  wecom-smartsheet-schema
+  wecom-mcp-doc
 )
 
 UNSUPPORTED_SKILLS=(
   wecom-contact-lookup
+  wecom-doc-manager
   wecom-edit-todo
   wecom-get-todo-detail
   wecom-get-todo-list
@@ -25,8 +23,11 @@ UNSUPPORTED_SKILLS=(
   wecom-meeting-manage
   wecom-meeting-query
   wecom-msg
+  wecom-preflight
   wecom-schedule
   wecom-send-media
+  wecom-smartsheet-data
+  wecom-smartsheet-schema
 )
 
 usage() {
@@ -36,7 +37,7 @@ Usage: scripts/install-plugin.sh [options]
 Install/sync this WeCom plugin to the OpenClaw host.
 
 Options:
-  --host <host>                 SSH host, default: ali-ai
+  --host <host>                 SSH host, default: your-host
   --plugin-dir <path>           Remote plugin dir, default: /root/.openclaw/extensions/wecom
   --skills-dir <path>           Remote shared skills dir, default: /data/openclaw/skills
   --run-tests                   Run npm test before syncing
