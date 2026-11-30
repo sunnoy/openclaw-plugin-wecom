@@ -11,6 +11,40 @@ const sdkReady = import("openclaw/plugin-sdk/media-runtime")
   }))
   .catch(() => ({}));
 
+// OpenClaw >= 2026.8.1 refuses new session work once the HTTP request that
+// started it has been released. Webhook handlers that ack first and dispatch
+// afterwards must hand that work to `runDetachedWebhookWork`, which gives it
+// its own admission root. Older hosts do not export it (2026.3.x does not ship
+// the subpath at all), so it is loaded dynamically and we fall back to plain
+// async execution there.
+//
+// The handle must be available synchronously: the SDK helper has to be called
+// while the request is still admitted, so callers cannot await the import.
+let sdkRunDetachedWebhookWork;
+const webhookGuardsReady = import("openclaw/plugin-sdk/webhook-request-guards")
+  .then((sdk) => {
+    if (typeof sdk.runDetachedWebhookWork === "function") {
+      sdkRunDetachedWebhookWork = sdk.runDetachedWebhookWork;
+    }
+  })
+  .catch(() => {});
+
+/**
+ * Run post-ack webhook work so the Gateway does not reject it once the
+ * originating request is released. Call it synchronously from the request
+ * handler, before the response is sent.
+ *
+ * @template T
+ * @param {() => Promise<T> | T} run
+ * @returns {Promise<T>}
+ */
+export function runDetachedWebhookWork(run) {
+  if (sdkRunDetachedWebhookWork) {
+    return sdkRunDetachedWebhookWork(run);
+  }
+  return Promise.resolve().then(run);
+}
+
 const MIME_BY_EXT = {
   ".aac": "audio/aac",
   ".amr": "audio/amr",
@@ -303,4 +337,6 @@ export { resolveStateDir };
 
 export const openclawCompatTesting = {
   normalizeMediaReference,
+  webhookGuardsReady,
+  hasSdkRunDetachedWebhookWork: () => typeof sdkRunDetachedWebhookWork === "function",
 };

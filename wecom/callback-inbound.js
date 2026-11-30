@@ -42,6 +42,7 @@ import {
 import { verifyCallbackSignature, decryptCallbackMessage } from "./callback-crypto.js";
 import { downloadCallbackMedia, CallbackMediaOversizeError } from "./callback-media.js";
 import { assertPathInsideSandbox } from "./sandbox.js";
+import { runDetachedWebhookWork } from "./openclaw-compat.js";
 import {
   buildInboundContext,
   ensureDefaultSessionReasoningLevel,
@@ -715,24 +716,29 @@ export function createCallbackHandler({ account, config, runtime }) {
       return true;
     }
 
-    // Respond to WeCom immediately (WeCom requires a fast HTTP response)
-    res.writeHead(200, { "Content-Type": "text/plain" });
-    res.end("success");
-
-    // Process asynchronously so we don't block the HTTP response
+    // Event frames / unsupported types return null (already logged).
     const parsedMsg = parseCallbackMessageXml(decryptedXml);
-    if (!parsedMsg) {
-      // Event frame or unsupported type, already logged in parseCallbackMessageXml
-      return true;
+
+    // Schedule processing before acking. On OpenClaw >= 2026.8.1 work that
+    // starts after the request is released is rejected with
+    // GatewayDrainingError ("Gateway is temporarily unavailable"), so the
+    // detached run must be registered while this request is still admitted.
+    if (parsedMsg) {
+      runDetachedWebhookWork(() =>
+        withCallbackTimeout(
+          processCallbackMessage({ parsedMsg, account, config, runtime }),
+          MESSAGE_PROCESS_TIMEOUT_MS,
+          `Callback message processing timed out (msgId=${parsedMsg.msgId})`,
+        ),
+      ).catch((err) => {
+        logger.error(`[CB:${account.accountId}] Failed to process callback message: ${err?.message ?? err}`);
+      });
     }
 
-    withCallbackTimeout(
-      processCallbackMessage({ parsedMsg, account, config, runtime }),
-      MESSAGE_PROCESS_TIMEOUT_MS,
-      `Callback message processing timed out (msgId=${parsedMsg.msgId})`,
-    ).catch((err) => {
-      logger.error(`[CB:${account.accountId}] Failed to process callback message: ${err.message}`);
-    });
+    // Respond to WeCom immediately (WeCom requires a fast HTTP response).
+    // Processing runs asynchronously and does not block this response.
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("success");
 
     return true;
   };
