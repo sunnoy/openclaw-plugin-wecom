@@ -1,11 +1,14 @@
 import {
   copyFileSync,
   existsSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -17,6 +20,7 @@ import {
   getConfigBackupPath,
   getEnsureDynamicAgentWriteQueue,
   getEnsuredDynamicAgentIds,
+  getFailedDynamicAgentIds,
   getOpenclawConfig,
   getPersistedDynamicAgentIds,
   getRuntime,
@@ -565,6 +569,82 @@ function resolveOpenclawConfigPath() {
   return override ? resolve(expandTilde(override)) : join(resolveStateDir(), "openclaw.json");
 }
 
+// OpenClaw 2026.11.12 (src/agents/workspace-legacy-state.ts) refuses to admit
+// an agent whose workspace still holds this pre-SQLite setup state file.
+const LEGACY_WORKSPACE_STATE_FILENAME = "openclaw-workspace-state.json";
+const LEGACY_WORKSPACE_STATE_ERROR_RE = /Legacy workspace setup state requires migration/i;
+// Ids produced by generateAgentId(): wecom-[<account>-]dm-<peer> / wecom-[<account>-]group-<peer>.
+const PLUGIN_DYNAMIC_AGENT_ID_RE = /^wecom-(?:[^\s/\\]+-)?(?:dm|group)-[a-z0-9_-]+$/;
+
+export function isPluginDynamicAgentId(agentId) {
+  return PLUGIN_DYNAMIC_AGENT_ID_RE.test(String(agentId ?? ""));
+}
+
+export function isLegacyWorkspaceStateError(err) {
+  return LEGACY_WORKSPACE_STATE_ERROR_RE.test(String(err?.message ?? err ?? ""));
+}
+
+function lstatOrNull(filePath) {
+  try {
+    return lstatSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+/** Hard-link then unlink so an existing archive is never overwritten. */
+function renameWithoutOverwrite(sourcePath, targetPath) {
+  try {
+    linkSync(sourcePath, targetPath);
+  } catch (err) {
+    if (err?.code === "EEXIST") {
+      return false;
+    }
+    // Filesystems without hard links: fall back to a checked rename.
+    if (lstatOrNull(targetPath)) {
+      return false;
+    }
+    renameSync(sourcePath, targetPath);
+    return true;
+  }
+  unlinkSync(sourcePath);
+  return true;
+}
+
+/**
+ * Rename <workspace>/openclaw-workspace-state.json of a plugin-managed dynamic
+ * agent to a timestamped, non-clobbering archive name. Nothing else in the
+ * workspace is touched. Returns the archive path, or null when there was
+ * nothing to archive.
+ */
+export function archiveLegacyWorkspaceSetupState(agentId, workspaceDir, { now = new Date() } = {}) {
+  if (!isPluginDynamicAgentId(agentId) || !workspaceDir) {
+    return null;
+  }
+  const sourcePath = join(workspaceDir, LEGACY_WORKSPACE_STATE_FILENAME);
+  if (!lstatOrNull(sourcePath)?.isFile()) {
+    return null;
+  }
+  const base = `${sourcePath}.wecom-archived-${now.toISOString().replace(/[:.]/g, "-")}`;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const targetPath = attempt === 0 ? base : `${base}-${attempt}`;
+    if (!renameWithoutOverwrite(sourcePath, targetPath)) {
+      continue;
+    }
+    logger.warn("WeCom: archived legacy workspace setup state so the dynamic agent can be added to agents.entries", {
+      agentId,
+      sourcePath,
+      archivedPath: targetPath,
+      note:
+        "This workspace's legacy setup state, Memory Core events and TOOLS.md are NOT migrated by the plugin. " +
+        "For a full migration, rename the archived file back to its original name and follow the OpenClaw " +
+        "`openclaw doctor --fix` flow.",
+    });
+    return targetPath;
+  }
+  throw new Error(`could not find a free archive name for ${sourcePath}`);
+}
+
 /** Copy openclaw.json to a timestamped directory under the OS temp dir, once per process. */
 function backupOpenclawConfigOnce() {
   const existing = getConfigBackupPath();
@@ -631,12 +711,45 @@ async function persistDynamicAgentEntry({ normalizedId, baseAgentId, configRunti
 
   // "auto" lets the Gateway hot-apply the agents.* change (no restart) and
   // publish the new agent for reply dispatch.
-  await configRuntime.mutateConfigFile({
-    afterWrite: { mode: "auto" },
-    mutate: (draft) => {
-      upsertAgentEntriesEntry(draft, normalizedId, baseAgentId);
-    },
-  });
+  const writeEntry = () =>
+    configRuntime.mutateConfigFile({
+      afterWrite: { mode: "auto" },
+      mutate: (draft) => {
+        upsertAgentEntriesEntry(draft, normalizedId, baseAgentId);
+      },
+    });
+  const failedIds = getFailedDynamicAgentIds();
+  try {
+    const workspaceDir = isPluginDynamicAgentId(normalizedId)
+      ? resolveAgentWorkspaceDirLocal(normalizedId, currentConfig)
+      : null;
+    const archivedBeforeWrite = workspaceDir
+      ? archiveLegacyWorkspaceSetupState(normalizedId, workspaceDir)
+      : null;
+    try {
+      await writeEntry();
+    } catch (err) {
+      // Retry once, and only if the refusal was the legacy workspace check and
+      // there was something left to archive (e.g. a race with the precheck).
+      if (!workspaceDir || archivedBeforeWrite || !isLegacyWorkspaceStateError(err)) {
+        throw err;
+      }
+      if (!archiveLegacyWorkspaceSetupState(normalizedId, workspaceDir)) {
+        throw err;
+      }
+      await writeEntry();
+    }
+  } catch (err) {
+    failedIds.add(normalizedId);
+    if (isLegacyWorkspaceStateError(err)) {
+      logger.error("WeCom: OpenClaw still refuses the dynamic agent's legacy workspace state; not retrying", {
+        agentId: normalizedId,
+        error: err?.message || String(err),
+      });
+    }
+    throw err;
+  }
+  failedIds.delete(normalizedId);
   persistedIds.add(normalizedId);
   logger.info("WeCom: dynamic agent persisted to agents.entries", { agentId: normalizedId });
 
@@ -745,7 +858,7 @@ export async function ensureDynamicAgentListed(agentId, templateDir, baseAgentId
       getEnsuredDynamicAgentIds().add(normalizedId);
     })
     .catch((err) => {
-      logger.warn("WeCom: failed to sync dynamic agent into agents.list", {
+      logger.warn("WeCom: failed to sync dynamic agent into the agent roster (agents.entries / agents.list)", {
         agentId: normalizedId,
         error: err?.message || String(err),
       });

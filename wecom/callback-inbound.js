@@ -30,7 +30,7 @@ import { MessageDeduplicator, splitTextByByteLimit } from "../utils.js";
 import { recordInboundMessage, recordOutboundActivity } from "./runtime-telemetry.js";
 import { setConfigProxyUrl } from "./http.js";
 import { setApiBaseUrl } from "./constants.js";
-import { dispatchLocks, setSessionChatInfo, streamContext } from "./state.js";
+import { dispatchLocks, hasDynamicAgentPersistFailed, setSessionChatInfo, streamContext } from "./state.js";
 import {
   CHANNEL_ID,
   CALLBACK_INBOUND_MAX_BODY_BYTES,
@@ -466,9 +466,11 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
           }),
           {
             // Only a just-persisted dynamic agent can be waiting for publication.
+            // A failed agents.entries write will never be published.
             canRetry: () =>
               Boolean(dynamicAgentId) &&
               route.agentId === dynamicAgentId &&
+              !hasDynamicAgentPersistFailed(dynamicAgentId) &&
               state.deliveryCount === 0,
             onRetry: ({ attempt, delayMs }) => {
               logPerf("dispatch_wait_agent_publication", { attempt, delayMs, routeAgentId: route.agentId });

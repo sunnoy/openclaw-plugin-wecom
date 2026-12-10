@@ -1,9 +1,10 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  archiveLegacyWorkspaceSetupState,
   ensureDynamicAgentListed,
   upsertAgentEntriesEntry,
   usesPersistedAgentRoster,
@@ -11,6 +12,7 @@ import {
 import { retryWhileRuntimeOwnerPending } from "../wecom/openclaw-compat.js";
 import {
   getOpenclawConfig,
+  hasDynamicAgentPersistFailed,
   resetStateForTesting,
   setOpenclawConfig,
   setRuntime,
@@ -157,6 +159,174 @@ describe("dynamic agents on OpenClaw 2026.11.12 (frozen config + agents.entries)
     await ensureDynamicAgentListed("wecom-dm-alice", null, "main");
 
     assert.equal(runtime.calls.length, 0);
+  });
+});
+
+describe("legacy workspace setup state on OpenClaw 2026.11.12", () => {
+  const LEGACY_FILE = "openclaw-workspace-state.json";
+  let workDir;
+  let workspaceRoot;
+  let originalConfigPath;
+  let originalTmpdir;
+  let sourceConfig;
+
+  const legacyError = (dir) =>
+    new Error(`Run openclaw doctor --fix. Legacy workspace setup state requires migration for ${dir}.`);
+
+  // Mirrors assertConfiguredWorkspaceStateReady for the agents a write adds.
+  function createCheckingRuntime({ beforeCheck } = {}) {
+    const runtime = createEntriesRuntime(sourceConfig);
+    const baseMutate = runtime.config.mutateConfigFile;
+    runtime.config.mutateConfigFile = async (params) => {
+      const callIndex = runtime.calls.length;
+      const probe = structuredClone(runtime.current);
+      await params.mutate(probe, {});
+      const added = Object.keys(probe.agents.entries).filter((id) => !Object.hasOwn(runtime.current.agents.entries, id));
+      beforeCheck?.(callIndex, added);
+      for (const id of added) {
+        const dir = join(workspaceRoot, id);
+        if (existsSync(join(dir, LEGACY_FILE))) {
+          runtime.calls.push(params);
+          throw legacyError(dir);
+        }
+      }
+      return baseMutate(params);
+    };
+    setOpenclawConfig(runtime.current);
+    setRuntime({ config: runtime.config });
+    return runtime;
+  }
+
+  function seedLegacyWorkspace(agentId) {
+    const dir = join(workspaceRoot, agentId);
+    mkdirSync(join(dir, "memory"), { recursive: true });
+    writeFileSync(join(dir, LEGACY_FILE), '{"version":1}');
+    writeFileSync(join(dir, "TOOLS.md"), "tools");
+    writeFileSync(join(dir, "AGENTS.md"), "agents");
+    writeFileSync(join(dir, "memory", "note.md"), "note");
+    return dir;
+  }
+
+  const archivedNames = (dir) => readdirSync(dir).filter((name) => name.startsWith(`${LEGACY_FILE}.wecom-archived-`));
+
+  beforeEach(() => {
+    workDir = mkdtempSync(join(tmpdir(), "wecom-legacyws-"));
+    workspaceRoot = join(workDir, "workspace");
+    mkdirSync(workspaceRoot, { recursive: true });
+    originalConfigPath = process.env.OPENCLAW_CONFIG_PATH;
+    originalTmpdir = process.env.TMPDIR;
+    sourceConfig = {
+      channels: { wecom: { dynamicAgents: { enabled: true } } },
+      agents: { defaults: { workspace: workspaceRoot }, entries: { main: {} } },
+    };
+    process.env.OPENCLAW_CONFIG_PATH = join(workDir, "openclaw.json");
+    writeFileSync(process.env.OPENCLAW_CONFIG_PATH, JSON.stringify(sourceConfig));
+    process.env.TMPDIR = join(workDir, "tmp");
+  });
+
+  afterEach(() => {
+    resetStateForTesting();
+    if (originalConfigPath === undefined) delete process.env.OPENCLAW_CONFIG_PATH;
+    else process.env.OPENCLAW_CONFIG_PATH = originalConfigPath;
+    if (originalTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = originalTmpdir;
+    rmSync(workDir, { recursive: true, force: true });
+  });
+
+  it("archives only the legacy state file and then writes the agent", async () => {
+    const dir = seedLegacyWorkspace("wecom-dm-hufei");
+    const runtime = createCheckingRuntime();
+
+    await ensureDynamicAgentListed("wecom-dm-hufei", null, "main");
+
+    assert.equal(existsSync(join(dir, LEGACY_FILE)), false);
+    const archived = archivedNames(dir);
+    assert.equal(archived.length, 1);
+    assert.match(archived[0], /^openclaw-workspace-state\.json\.wecom-archived-\d{4}-\d{2}-\d{2}T[\d-]+Z$/);
+    assert.equal(readFileSync(join(dir, archived[0]), "utf8"), '{"version":1}');
+    assert.equal(readFileSync(join(dir, "TOOLS.md"), "utf8"), "tools");
+    assert.equal(readFileSync(join(dir, "AGENTS.md"), "utf8"), "agents");
+    assert.equal(readFileSync(join(dir, "memory", "note.md"), "utf8"), "note");
+    assert.ok(Object.hasOwn(runtime.current.agents.entries, "wecom-dm-hufei"));
+    assert.equal(runtime.current.agents.entries.main.workspace, workspaceRoot);
+    assert.equal(hasDynamicAgentPersistFailed("wecom-dm-hufei"), false);
+  });
+
+  it("archives and retries once when OpenClaw reports the legacy state after the precheck", async () => {
+    const dir = join(workspaceRoot, "wecom-group-g1");
+    const runtime = createCheckingRuntime({
+      beforeCheck: (callIndex) => {
+        if (callIndex === 0) {
+          seedLegacyWorkspace("wecom-group-g1");
+        }
+      },
+    });
+
+    await ensureDynamicAgentListed("wecom-group-g1", null, "main");
+
+    assert.equal(runtime.calls.length, 2);
+    assert.equal(archivedNames(dir).length, 1);
+    assert.ok(Object.hasOwn(runtime.current.agents.entries, "wecom-group-g1"));
+  });
+
+  it("fails immediately when OpenClaw still refuses after archiving", async () => {
+    const dir = seedLegacyWorkspace("wecom-dm-hufei");
+    const runtime = createCheckingRuntime();
+    runtime.config.mutateConfigFile = async (params) => {
+      runtime.calls.push(params);
+      throw legacyError(dir);
+    };
+
+    const started = Date.now();
+    await ensureDynamicAgentListed("wecom-dm-hufei", null, "main");
+
+    assert.equal(runtime.calls.length, 1);
+    assert.ok(Date.now() - started < 2000);
+    assert.equal(archivedNames(dir).length, 1);
+    assert.equal(hasDynamicAgentPersistFailed("wecom-dm-hufei"), true);
+    assert.equal(Object.hasOwn(runtime.current.agents.entries, "wecom-dm-hufei"), false);
+  });
+
+  it("does not overwrite an existing archive with the same name", () => {
+    const dir = seedLegacyWorkspace("wecom-dm-hufei");
+    const now = new Date("2026-12-01T06:00:00.000Z");
+    const base = `${LEGACY_FILE}.wecom-archived-2026-12-01T06-00-00-000Z`;
+    writeFileSync(join(dir, base), "earlier archive");
+
+    const archivedPath = archiveLegacyWorkspaceSetupState("wecom-dm-hufei", dir, { now });
+
+    assert.equal(archivedPath, join(dir, `${base}-1`));
+    assert.equal(readFileSync(join(dir, base), "utf8"), "earlier archive");
+    assert.equal(readFileSync(archivedPath, "utf8"), '{"version":1}');
+    assert.equal(existsSync(join(dir, LEGACY_FILE)), false);
+  });
+
+  it("leaves main and non-plugin agents untouched", async () => {
+    const mainDir = join(workspaceRoot, "main-ws");
+    mkdirSync(mainDir, { recursive: true });
+    writeFileSync(join(mainDir, LEGACY_FILE), "{}");
+    assert.equal(archiveLegacyWorkspaceSetupState("main", mainDir), null);
+    assert.equal(existsSync(join(mainDir, LEGACY_FILE)), true);
+
+    const salesDir = seedLegacyWorkspace("sales");
+    const runtime = createCheckingRuntime();
+    await ensureDynamicAgentListed("sales", null, "main");
+
+    assert.equal(runtime.calls.length, 1);
+    assert.equal(existsSync(join(salesDir, LEGACY_FILE)), true);
+    assert.deepEqual(archivedNames(salesDir), []);
+    assert.equal(Object.hasOwn(runtime.current.agents.entries, "sales"), false);
+  });
+
+  it("does not archive anything for a new workspace", async () => {
+    const runtime = createCheckingRuntime();
+
+    await ensureDynamicAgentListed("wecom-dm-newuser", null, "main");
+
+    assert.equal(runtime.calls.length, 1);
+    const dir = join(workspaceRoot, "wecom-dm-newuser");
+    assert.deepEqual(existsSync(dir) ? archivedNames(dir) : [], []);
+    assert.ok(Object.hasOwn(runtime.current.agents.entries, "wecom-dm-newuser"));
   });
 });
 

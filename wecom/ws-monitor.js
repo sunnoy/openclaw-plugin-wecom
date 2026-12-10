@@ -52,7 +52,14 @@ import {
   recordOutboundActivity,
   recordPassiveReply,
 } from "./runtime-telemetry.js";
-import { dispatchLocks, getRuntime, setOpenclawConfig, setSessionChatInfo, streamContext } from "./state.js";
+import {
+  dispatchLocks,
+  getRuntime,
+  hasDynamicAgentPersistFailed,
+  setOpenclawConfig,
+  setSessionChatInfo,
+  streamContext,
+} from "./state.js";
 import {
   cleanupWsAccount,
   deleteMessageState,
@@ -2424,6 +2431,8 @@ async function processWsMessage({
             canRetry: () =>
               Boolean(dynamicAgentId) &&
               route.agentId === dynamicAgentId &&
+              // A failed agents.entries write will never be published.
+              !hasDynamicAgentPersistFailed(dynamicAgentId) &&
               !state.deliverCalled &&
               !state.reasoningText,
             onRetry: ({ attempt, delayMs }) => {
