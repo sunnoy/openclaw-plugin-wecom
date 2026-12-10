@@ -11,7 +11,7 @@ import { applyOutboundSenderProtocol, resolveOutboundSenderLabel } from "./outbo
 import { buildCfgForDispatch } from "./cfg-for-dispatch.js";
 import { retryWhileRuntimeOwnerPending } from "./openclaw-compat.js";
 import { logger } from "../logger.js";
-import { normalizeThinkingTags } from "../think-parser.js";
+import { normalizeThinkingTags, parseThinkingContent } from "../think-parser.js";
 import { MessageDeduplicator } from "../utils.js";
 import {
   extractGroupMessageContent,
@@ -875,6 +875,77 @@ function stripThinkTags(text) {
   return String(text ?? "").replace(/<think>[\s\S]*?<\/think>/g, "").trim();
 }
 
+/**
+ * Resolve the visible text that should be forwarded to WeCom for a streamed
+ * reply, avoiding thinking content leaks:
+ *
+ * - When the model reports reasoning through the dedicated reasoning stream
+ *   (state.reasoningText is set), any `<think>...</think>` blocks echoed into
+ *   the visible text stream are redundant and MUST be stripped — otherwise
+ *   buildWsStreamContent would emit nested `<think>` tags and the WeCom
+ *   client would surface the thinking content as visible text.
+ * - When the model writes its thinking directly into the text stream (no
+ *   reasoning stream), the thinking blocks are kept and normalized so the
+ *   WeCom client can render them as a collapsed "已完成思考" block.
+ *
+ * @param {string} accumulatedText
+ * @param {string} reasoningText
+ * @returns {string}
+ */
+function resolveStreamVisibleText(accumulatedText, reasoningText) {
+  const raw = String(accumulatedText ?? "");
+  if (String(reasoningText ?? "").trim()) {
+    return parseThinkingContent(raw).visibleContent;
+  }
+  return raw;
+}
+
+/**
+ * Visible text for non-stream outputs (passive markdown, Agent API fallback),
+ * where WeCom cannot collapse `<think>` blocks.
+ */
+function resolvePlainVisibleText(text) {
+  return parseThinkingContent(String(text ?? "")).visibleContent;
+}
+
+function normalizeTextForDedupe(text) {
+  return resolvePlainVisibleText(text).replace(/\s+/g, "");
+}
+
+/**
+ * Merge a delivered payload text into the accumulated stream text.
+ *
+ * All deliveries for one inbound message share a single WeCom stream, so a
+ * `final` payload that repeats text already streamed as `block` payloads
+ * would show up twice. OpenClaw normally drops such finals, but it compares
+ * per assistant message and can still deliver the full final text (e.g. after
+ * a block delivery timed out). Mirror its whitespace-insensitive comparison:
+ * skip a final already at the end of the stream, and replace the stream
+ * when the final is a superset of it.
+ *
+ * @returns {{ text: string, action: "append" | "skip" | "replace" }}
+ */
+function mergeDeliveredReplyText(accumulatedText, chunk, kind) {
+  const current = String(accumulatedText ?? "");
+  const next = String(chunk ?? "");
+  const appended = { text: current + next, action: "append" };
+  if (kind !== "final" || !current || !next) {
+    return appended;
+  }
+  const currentKey = normalizeTextForDedupe(current);
+  const nextKey = normalizeTextForDedupe(next);
+  if (!currentKey || !nextKey) {
+    return appended;
+  }
+  if (currentKey.endsWith(nextKey)) {
+    return { text: current, action: "skip" };
+  }
+  if (nextKey.startsWith(currentKey)) {
+    return { text: next, action: "replace" };
+  }
+  return appended;
+}
+
 async function sendMediaBatch({ wsClient, frame, state, account, runtime, config, agentId }) {
   const mediaLocalRoots = resolveReplyMediaLocalRoots(config, agentId);
 
@@ -975,12 +1046,12 @@ async function flushQueuedReplyMedia({ wsClient, frame, state, account, runtime,
 }
 
 async function finishThinkingStream({ wsClient, frame, state, accountId }) {
-  const visibleText = stripThinkTags(state.accumulatedText);
+  const visibleText = resolveStreamVisibleText(state.accumulatedText, state.reasoningText);
   let finishText;
   let allowEmpty = false;
 
-  if (visibleText) {
-    let finalVisibleText = state.accumulatedText;
+  if (stripThinkTags(visibleText)) {
+    let finalVisibleText = visibleText;
     if (state.hasMediaFailed && state.mediaErrorSummary) {
       finalVisibleText += `\n\n${state.mediaErrorSummary}`;
     }
@@ -1953,7 +2024,7 @@ async function processWsMessage({
     lastStreamSentAt = lastReasoningSendAt;
     const streamText = buildWsStreamContent({
       reasoningText: state.reasoningText,
-      visibleText: state.accumulatedText,
+      visibleText: resolveStreamVisibleText(state.accumulatedText, state.reasoningText),
       finish: false,
     });
     if (streamText) {
@@ -1985,7 +2056,7 @@ async function processWsMessage({
     if (!canSendIntermediate()) return;
     lastVisibleSendAt = Date.now();
     lastStreamSentAt = lastVisibleSendAt;
-    const visibleText = state.accumulatedText;
+    const visibleText = resolveStreamVisibleText(state.accumulatedText, state.reasoningText);
     const streamText = buildWsStreamContent({
       reasoningText: state.reasoningText,
       visibleText,
@@ -2031,7 +2102,10 @@ async function processWsMessage({
     }
 
     if (hadPendingReasoning) {
-      const visibleText = hadPendingVisible ? state.accumulatedText : lastForwardedVisibleText;
+      const visibleText = resolveStreamVisibleText(
+        hadPendingVisible ? state.accumulatedText : lastForwardedVisibleText,
+        state.reasoningText,
+      );
       const streamText = buildWsStreamContent({
         reasoningText: state.reasoningText,
         visibleText,
@@ -2089,7 +2163,7 @@ async function processWsMessage({
           lastStreamSentAt = Date.now();
           const keepaliveText = resolveWsKeepaliveContent({
             reasoningText: state.reasoningText,
-            visibleText: state.accumulatedText,
+            visibleText: resolveStreamVisibleText(state.accumulatedText, state.reasoningText),
             lastStreamText: lastNonEmptyStreamText,
           });
           if (keepaliveText) {
@@ -2116,7 +2190,7 @@ async function processWsMessage({
       lastStreamSentAt = Date.now();
       const keepaliveText = resolveWsKeepaliveContent({
         reasoningText: state.reasoningText,
-        visibleText: state.accumulatedText,
+        visibleText: resolveStreamVisibleText(state.accumulatedText, state.reasoningText),
         lastStreamText: lastNonEmptyStreamText,
       });
       if (keepaliveText) {
@@ -2147,13 +2221,14 @@ async function processWsMessage({
     await flushPendingStreamUpdates();
 
     const oldStreamId = state.streamId;
-    const hasVisibleText = Boolean(stripThinkTags(state.accumulatedText));
+    const visibleText = resolveStreamVisibleText(state.accumulatedText, state.reasoningText);
+    const hasVisibleText = Boolean(stripThinkTags(visibleText));
 
     // Build finish content.  When still in the thinking phase (no visible
     // text yet), append a small marker so the finished message is not empty.
     const finishText = buildWsStreamContent({
       reasoningText: state.reasoningText,
-      visibleText: hasVisibleText ? state.accumulatedText : "⏳ 处理中…",
+      visibleText: hasVisibleText ? visibleText : "⏳ 处理中…",
       finish: true,
     });
 
@@ -2377,7 +2452,15 @@ async function processWsMessage({
 
                 if (chunk) {
                   stopWaitingModelUpdates();
-                  state.accumulatedText += chunk;
+                  const merged = mergeDeliveredReplyText(state.accumulatedText, chunk, info?.kind);
+                  if (merged.action !== "append") {
+                    logPerf("final_text_deduplicated", {
+                      action: merged.action,
+                      chunkChars: chunk.length,
+                      accumulatedChars: state.accumulatedText.length,
+                    });
+                  }
+                  state.accumulatedText = merged.text;
                 }
 
                 for (const mediaUrl of mediaUrls) {
@@ -2388,7 +2471,7 @@ async function processWsMessage({
                 }
 
                 const passiveMarkdownCandidate = buildPassiveMarkdownReplyText(
-                  state.accumulatedText,
+                  resolvePlainVisibleText(state.accumulatedText),
                   state.replyMediaUrls,
                 );
                 if (shouldUsePassiveMarkdownReply(passiveMarkdownCandidate, state.replyMediaUrls)) {
@@ -2444,7 +2527,7 @@ async function processWsMessage({
 
       const hasStartedStream = () => streamMessagesSent > 0 || Boolean(perfState.thinkingSentAt);
       const passiveMarkdownCandidate = buildPassiveMarkdownReplyText(
-        state.accumulatedText,
+        resolvePlainVisibleText(state.accumulatedText),
         state.replyMediaUrls,
       );
       const usePassiveMarkdown = state.forcePassiveMarkdown || shouldUsePassiveMarkdownReply(
@@ -2494,7 +2577,7 @@ async function processWsMessage({
           }
 
           let passiveMarkdownText = buildPassiveMarkdownReplyText(
-            state.accumulatedText,
+            resolvePlainVisibleText(state.accumulatedText),
             state.replyMediaUrls,
           );
           if (state.hasMediaFailed && state.mediaErrorSummary) {
@@ -2543,9 +2626,10 @@ async function processWsMessage({
           chatId,
           senderId,
         });
-        if (state.accumulatedText) {
+        const pendingReplyText = resolvePlainVisibleText(state.accumulatedText);
+        if (pendingReplyText) {
           enqueuePendingReply(account.accountId, {
-            text: state.accumulatedText,
+            text: pendingReplyText,
             senderId,
             chatId,
             isGroupChat,
@@ -2578,9 +2662,10 @@ async function processWsMessage({
         });
       } catch (finishErr) {
         logger.error(`[WS] Failed to finish thinking stream after dispatch error: ${finishErr.message}`);
-        if (state.accumulatedText) {
+        const pendingReplyText = resolvePlainVisibleText(state.accumulatedText);
+        if (pendingReplyText) {
           enqueuePendingReply(account.accountId, {
-            text: state.accumulatedText,
+            text: pendingReplyText,
             senderId,
             chatId,
             isGroupChat,
@@ -2808,6 +2893,8 @@ export const wsMonitorTesting = {
   flushPendingRepliesViaAgentApi,
   stripThinkTags,
   finishThinkingStream,
+  resolveStreamVisibleText,
+  mergeDeliveredReplyText,
 };
 
 export { buildReplyMediaGuidance, ensureDefaultSessionReasoningLevel, normalizeReplyMediaUrlForLoad };

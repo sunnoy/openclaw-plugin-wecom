@@ -1643,6 +1643,112 @@ describe("WS e2e", () => {
     }
   });
 
+  it("does not forward echoed thinking blocks in any frame when a reasoning stream exists", async () => {
+    const harness = await startHarness({
+      dispatchReply: async ({ dispatcherOptions, replyOptions }) => {
+        await replyOptions?.onReasoningStream?.({ text: "Reasoning:\n_The user said ok_" });
+        await dispatcherOptions.deliver(
+          { text: "<think>我在思考 step3</think>\n好的，现在更新 step3。" },
+          { kind: "block" },
+        );
+        await replyOptions?.onReasoningStream?.({ text: "Reasoning:\n_The user said ok_\n_check step6_" });
+        await dispatcherOptions.deliver({ text: "\n继续更新 step6。" }, { kind: "block" });
+      },
+    });
+
+    try {
+      harness.wsClient.emit(
+        "message",
+        createMessageFrame({
+          msgtype: "text",
+          text: { content: "认可" },
+        }),
+      );
+
+      await eventually(() => {
+        const calls = harness.wsClient.replyStreamCalls;
+        assert.ok(calls.length > 0);
+        assert.equal(calls.at(-1).finish, true);
+      });
+
+      for (const call of harness.wsClient.replyStreamCalls) {
+        assert.doesNotMatch(call.content, /我在思考/);
+        assert.ok((call.content.match(/<think>/g) ?? []).length <= 1, call.content);
+      }
+      assert.equal(
+        harness.wsClient.replyStreamCalls.at(-1).content,
+        "<think>The user said ok\ncheck step6</think>\n好的，现在更新 step3。\n继续更新 step6。",
+      );
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("shows streamed text once when OpenClaw also delivers the same final text", async () => {
+    const harness = await startHarness({
+      dispatchReply: async ({ dispatcherOptions }) => {
+        await dispatcherOptions.deliver({ text: "好的，现在更新 step3 和 step6 的报告文件。" }, { kind: "block" });
+        await dispatcherOptions.deliver({ text: "\n\n更新完成。" }, { kind: "block" });
+        await dispatcherOptions.deliver(
+          { text: "好的，现在更新 step3 和 step6 的报告文件。\n\n更新完成。" },
+          { kind: "final" },
+        );
+      },
+    });
+
+    try {
+      harness.wsClient.emit(
+        "message",
+        createMessageFrame({
+          msgtype: "text",
+          text: { content: "继续" },
+        }),
+      );
+
+      await eventually(() => {
+        const calls = harness.wsClient.replyStreamCalls;
+        assert.ok(calls.length > 0);
+        assert.equal(calls.at(-1).finish, true);
+      });
+
+      assert.equal(
+        harness.wsClient.replyStreamCalls.at(-1).content,
+        "好的，现在更新 step3 和 step6 的报告文件。\n\n更新完成。",
+      );
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("replaces partially streamed text when the final text is a superset", async () => {
+    const harness = await startHarness({
+      dispatchReply: async ({ dispatcherOptions }) => {
+        await dispatcherOptions.deliver({ text: "好的，现在更新 step3" }, { kind: "block" });
+        await dispatcherOptions.deliver({ text: "好的，现在更新 step3 和 step6。" }, { kind: "final" });
+      },
+    });
+
+    try {
+      harness.wsClient.emit(
+        "message",
+        createMessageFrame({
+          msgtype: "text",
+          text: { content: "继续" },
+        }),
+      );
+
+      await eventually(() => {
+        const calls = harness.wsClient.replyStreamCalls;
+        assert.ok(calls.length > 0);
+        assert.equal(calls.at(-1).finish, true);
+      });
+
+      assert.equal(harness.wsClient.replyStreamCalls.at(-1).content, "好的，现在更新 step3 和 step6。");
+    } finally {
+      await harness.stop();
+    }
+  });
+
   it("updates the waiting stream every second and stops once the first reasoning token arrives", async () => {
     const harness = await startHarness({
       configOverrides: {
