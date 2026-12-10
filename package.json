@@ -30,7 +30,8 @@
   },
   "scripts": {
     "test": "npm run test:unit",
-    "test:unit": "node --test tests/*.test.js"
+    "test:unit": "node --test tests/*.test.js",
+    "pack:offline": "bash scripts/pack-offline.sh"
   },
   "openclaw": {
     "extensions": [

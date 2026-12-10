@@ -94,6 +94,31 @@ openclaw plugins install @sunnoy/wecom
 
 > **从官方插件迁移：** 如果之前使用 `openclaw plugins install @wecom/wecom-openclaw-plugin`，请先卸载官方插件再安装本插件。`channels.wecom` 配置字段兼容，无需修改。
 
+### 离线/隔离环境安装
+
+生产环境没有 npm 或无法访问 npm 仓库时，使用带依赖的离线包。离线包已包含按 `package-lock.json` 锁定版本安装的生产依赖 `node_modules`（不含 `openclaw`，由宿主提供），安装时不需要再执行 `npm ci` / `npm install`。依赖均为纯 JavaScript，没有原生模块，同一个包可用于 Linux / macOS / Windows 和任意 CPU 架构，Node 版本以 OpenClaw 自身要求为准。
+
+在有网络的机器上打包（仓库根目录，需要 Node 和 npm）：
+
+```bash
+npm run pack:offline
+# 产物：dist/sunnoy-wecom-<版本>-offline-with-deps.tgz
+```
+
+在生产机器上安装（包内顶层目录就是 `wecom/`，解压到 OpenClaw 的 `extensions` 目录即可，以默认状态目录 `~/.openclaw` 为例）：
+
+```bash
+cd ~/.openclaw/extensions
+mv wecom /tmp/wecom-backup-$(date +%Y%m%d-%H%M%S)   # 如已安装旧版本，先移走
+tar -xzf /path/to/sunnoy-wecom-<版本>-offline-with-deps.tgz -C ~/.openclaw/extensions
+# 若 Gateway 不是以解压用户运行，确认该用户对 extensions/wecom 可读，例如：chown -R <gateway 用户> ~/.openclaw/extensions/wecom
+openclaw gateway restart   # 或重启 Gateway 所在的容器/服务，必须重启才会重新加载插件
+```
+
+- 不要把 tgz 文件留在 `extensions` 目录里。
+- OpenClaw `2026.8.1+` 需要在 `openclaw.json` 中设置 `plugins.entries.wecom.hooks.allowConversationAccess: true`（见[核心配置](#核心配置)）。
+- 重启后日志中应出现 `[wecom] Registering WeCom WS plugin` 和 `[WS:default] Authentication successful`；可用 `openclaw plugins doctor` 确认 wecom 没有加载错误。
+
 ## 从 HTTP 回调迁移
 
 如果之前使用 HTTP 回调模式（Token + EncodingAESKey + 回调 URL），迁移步骤如下：
