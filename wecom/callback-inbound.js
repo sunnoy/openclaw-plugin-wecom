@@ -24,12 +24,13 @@ import {
   shouldUseDynamicAgent,
 } from "../dynamic-agent.js";
 import { ensureDynamicAgentListed } from "./workspace-template.js";
-import { normalizeThinkingTags } from "../think-parser.js";
+import { retryWhileRuntimeOwnerPending } from "./openclaw-compat.js";
+import { normalizeThinkingTags, parseThinkingContent } from "../think-parser.js";
 import { MessageDeduplicator, splitTextByByteLimit } from "../utils.js";
 import { recordInboundMessage, recordOutboundActivity } from "./runtime-telemetry.js";
 import { setConfigProxyUrl } from "./http.js";
 import { setApiBaseUrl } from "./constants.js";
-import { dispatchLocks, setSessionChatInfo, streamContext } from "./state.js";
+import { dispatchLocks, hasDynamicAgentPersistFailed, setSessionChatInfo, streamContext } from "./state.js";
 import {
   CHANNEL_ID,
   CALLBACK_INBOUND_MAX_BODY_BYTES,
@@ -194,7 +195,9 @@ async function loadLocalReplyMedia(mediaUrl, config, agentId, runtime) {
 }
 
 function resolveCallbackFinalText(accumulatedText, replyMediaUrls = []) {
-  const normalizedText = normalizeThinkingTags(String(accumulatedText ?? "").trim());
+  // Agent API messages cannot collapse <think> blocks, so drop thinking content.
+  const { visibleContent } = parseThinkingContent(String(accumulatedText ?? "").trim());
+  const normalizedText = normalizeThinkingTags(visibleContent);
   if (normalizedText) {
     return normalizedText;
   }
@@ -432,8 +435,8 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
       });
       await streamContext.run(
         { streamId, streamKey: peerId, agentId: route.agentId, accountId: account.accountId },
-        async () => {
-          await core.reply.dispatchReplyWithBufferedBlockDispatcher({
+        async () => retryWhileRuntimeOwnerPending(
+          () => core.reply.dispatchReplyWithBufferedBlockDispatcher({
             ctx: ctxPayload,
             cfg: config,
             // Disable block-streaming since Agent API replies are sent atomically
@@ -462,8 +465,20 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
                 logger.error(`[CB] ${info.kind} reply block failed: ${error.message}`);
               },
             },
-          });
-        },
+          }),
+          {
+            // Only a just-persisted dynamic agent can be waiting for publication.
+            // A failed agents.entries write will never be published.
+            canRetry: () =>
+              Boolean(dynamicAgentId) &&
+              route.agentId === dynamicAgentId &&
+              !hasDynamicAgentPersistFailed(dynamicAgentId) &&
+              state.deliveryCount === 0,
+            onRetry: ({ attempt, delayMs }) => {
+              logPerf("dispatch_wait_agent_publication", { attempt, delayMs, routeAgentId: route.agentId });
+            },
+          },
+        ),
       );
 
       logPerf("dispatch_returned", {

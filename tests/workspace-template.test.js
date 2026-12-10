@@ -193,6 +193,51 @@ describe("ensureDynamicAgentListed", () => {
     assert.equal(writes.length, 1);
     assert.ok(writes[0].agents.list.some((entry) => entry.id === "wecom-dm-alice"));
   });
+
+  it("persists through mutateConfigFile on OpenClaw 2026.8.1+ runtimes", async () => {
+    const cfg = {
+      channels: { wecom: {} },
+      agents: { list: [{ id: "main" }] },
+    };
+    const calls = [];
+    setOpenclawConfig(cfg);
+    setRuntime({
+      config: {
+        current: () => cfg,
+        mutateConfigFile: async (params) => calls.push(params),
+        replaceConfigFile: async () => {},
+      },
+    });
+
+    await ensureDynamicAgentListed("wecom-dm-alice", null, "main", { persistToConfig: true });
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].afterWrite.mode, "auto");
+    const draft = { channels: { wecom: {} }, agents: { list: [{ id: "main" }] } };
+    calls[0].mutate(draft);
+    assert.ok(draft.agents.list.some((entry) => entry.id === "wecom-dm-alice"));
+  });
+
+  it("does not call mutateConfigFile without persistToConfig", async () => {
+    const cfg = {
+      channels: { wecom: {} },
+      agents: { list: [{ id: "main" }] },
+    };
+    const calls = [];
+    setOpenclawConfig(cfg);
+    setRuntime({
+      config: {
+        current: () => cfg,
+        mutateConfigFile: async (params) => calls.push(params),
+        replaceConfigFile: async () => {},
+      },
+    });
+
+    await ensureDynamicAgentListed("wecom-dm-alice", null, "main");
+
+    assert.equal(calls.length, 0);
+    assert.ok(cfg.agents.list.some((entry) => entry.id === "wecom-dm-alice"));
+  });
 });
 
 describe("seedAgentWorkspace", () => {

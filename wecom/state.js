@@ -8,6 +8,9 @@ const runtimeState = {
   channelRuntime: null,
   ensuredDynamicAgentIds: new Set(),
   ensureDynamicAgentWriteQueue: Promise.resolve(),
+  persistedDynamicAgentIds: new Set(),
+  failedDynamicAgentIds: new Set(),
+  configBackupPath: null,
   sessionChatInfo: new Map(),
 };
 
@@ -53,6 +56,22 @@ export function getEnsureDynamicAgentWriteQueue() {
 
 export function setEnsureDynamicAgentWriteQueue(queuePromise) {
   runtimeState.ensureDynamicAgentWriteQueue = queuePromise;
+}
+export function getPersistedDynamicAgentIds() {
+  return runtimeState.persistedDynamicAgentIds;
+}
+/** Dynamic agents whose agents.entries write failed; reply dispatch must not wait for their publication. */
+export function getFailedDynamicAgentIds() {
+  return runtimeState.failedDynamicAgentIds;
+}
+export function hasDynamicAgentPersistFailed(agentId) {
+  return runtimeState.failedDynamicAgentIds.has(String(agentId ?? "").trim().toLowerCase());
+}
+export function getConfigBackupPath() {
+  return runtimeState.configBackupPath;
+}
+export function setConfigBackupPath(backupPath) {
+  runtimeState.configBackupPath = backupPath;
 }
 
 function normalizeSessionKey(sessionKey) {
@@ -129,6 +148,9 @@ export function resetStateForTesting() {
   runtimeState.channelRuntime = null;
   runtimeState.ensuredDynamicAgentIds = new Set();
   runtimeState.ensureDynamicAgentWriteQueue = Promise.resolve();
+  runtimeState.persistedDynamicAgentIds = new Set();
+  runtimeState.failedDynamicAgentIds = new Set();
+  runtimeState.configBackupPath = null;
   runtimeState.sessionChatInfo = new Map();
   dispatchLocks.clear();
 }

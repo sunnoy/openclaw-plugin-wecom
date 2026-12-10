@@ -35,7 +35,7 @@ import {
   setApiBaseUrl,
 } from "./constants.js";
 import { uploadAndSendMedia } from "./media-uploader.js";
-import { getExtendedMediaLocalRoots } from "./openclaw-compat.js";
+import { getExtendedMediaLocalRoots, persistRuntimeConfig } from "./openclaw-compat.js";
 import { applyOutboundSenderProtocol } from "./outbound-sender-protocol.js";
 import { extractParentAgentId } from "./parent-resolver.js";
 import { sendWsMessage, startWsMonitor } from "./ws-monitor.js";
@@ -678,8 +678,17 @@ export const wecomChannelPlugin = {
           })
         : cfg;
       const runtime = getRuntime();
-      if (cleared && runtime?.config?.writeConfigFile) {
-        await runtime.config.writeConfigFile(nextCfg);
+      if (cleared) {
+        await persistRuntimeConfig(runtime?.config, {
+          mutate: (draft) => {
+            const next = updateAccountConfig(draft, accountId, {
+              botId: undefined,
+              secret: undefined,
+            });
+            draft.channels = next.channels;
+          },
+          legacyNextConfig: nextCfg,
+        });
       }
       const resolved = resolveAccount(nextCfg, accountId);
       return {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { afterEach, describe, it } from "node:test";
 import { getExtendedMediaLocalRoots, loadOutboundMediaFromUrl } from "../wecom/openclaw-compat.js";
 
@@ -66,7 +66,7 @@ describe("openclaw media compat", () => {
       mediaLocalRoots: [dir],
       runtimeLoadMedia: async (mediaUrl, options) => {
         runtimeCalled = true;
-        assert.equal(mediaUrl, filePath);
+        assert.equal(mediaUrl, await realpath(filePath));
         assert.ok(options.localRoots.includes(dir));
         return {
           buffer: Buffer.from("runtime-image"),
