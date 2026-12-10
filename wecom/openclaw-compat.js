@@ -299,6 +299,43 @@ export async function loadOutboundMediaFromUrl(mediaUrl, options = {}) {
   return fetchRemoteMedia(normalized, options);
 }
 
+/**
+ * Whether the plugin runtime can persist openclaw.json.
+ * OpenClaw >= 2026.8.1 exposes only `mutateConfigFile`; older hosts expose
+ * `writeConfigFile`.
+ */
+export function hasRuntimeConfigWriter(configRuntime) {
+  return (
+    typeof configRuntime?.mutateConfigFile === "function" || typeof configRuntime?.writeConfigFile === "function"
+  );
+}
+
+/**
+ * Persist a config change through whichever writer the host provides.
+ *
+ * @param {object} configRuntime - `api.runtime.config`
+ * @param {object} params
+ * @param {(draft: object) => void} params.mutate - Applies the change to a draft (mutateConfigFile path).
+ * @param {object} params.legacyNextConfig - Full next config (legacy writeConfigFile path).
+ * @returns {Promise<"mutated"|"written"|"unavailable">}
+ */
+export async function persistRuntimeConfig(configRuntime, { mutate, legacyNextConfig }) {
+  if (typeof configRuntime?.mutateConfigFile === "function") {
+    await configRuntime.mutateConfigFile({
+      afterWrite: { mode: "auto" },
+      mutate: (draft) => {
+        mutate(draft);
+      },
+    });
+    return "mutated";
+  }
+  if (typeof configRuntime?.writeConfigFile === "function") {
+    await configRuntime.writeConfigFile(legacyNextConfig);
+    return "written";
+  }
+  return "unavailable";
+}
+
 export { resolveStateDir };
 
 export const openclawCompatTesting = {

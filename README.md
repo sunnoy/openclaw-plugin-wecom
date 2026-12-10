@@ -73,7 +73,7 @@
 
 ## 前置要求
 
-- 已安装 [OpenClaw](https://github.com/openclaw/openclaw) `2026.3.23-2+`
+- 已安装 [OpenClaw](https://github.com/openclaw/openclaw) `2026.3.23-2+`（已在 `2026.6.7(-beta.1)` 和 `2026.11.4` 上验证；`2026.11.4` 要求 Node `>=24.16.0 <25 || >=26.1.0`）
 - 企业微信管理后台权限，可创建 AI 机器人或自建应用
 - **机器人已切换到长连接模式**（参考[官方文档](https://open.work.weixin.qq.com/help2/pc/cat?doc_id=21657)）
 - 运行 OpenClaw 的机器可以出站访问：
@@ -88,7 +88,7 @@ Bot 主链路不需要企业微信反向访问你的 HTTP 回调地址。
 openclaw plugins install @sunnoy/wecom
 ```
 
-> **3.0 兼容性说明：** 从 `3.0.0` 开始，本插件仅支持 OpenClaw `2026.3.23-2+`。旧版 OpenClaw 请继续使用 `2.x`。
+> **3.0 兼容性说明：** 从 `3.0.0` 开始，本插件仅支持 OpenClaw `2026.3.23-2+`。旧版 OpenClaw 请继续使用 `2.x`。已在 OpenClaw `2026.6.7(-beta.1)` 和 `2026.11.4` 上验证。OpenClaw `2026.8.1+` 需要额外设置 `plugins.entries.wecom.hooks.allowConversationAccess: true`（见[核心配置](#核心配置)）。
 
 > **3.1 MCP 说明：** `wecom_mcp` 已按官方 `@wecom/wecom-openclaw-plugin@2026.4.23` 协商版本与 `@wecom/aibot-node-sdk@1.0.6` 对齐。企业规模和机器人权限仍由企业微信后端控制；当前大型企业常见只开放 `doc` 类 MCP 能力。
 
@@ -125,7 +125,10 @@ npm test
   "plugins": {
     "entries": {
       "wecom": {
-        "enabled": true
+        "enabled": true,
+        "hooks": {
+          "allowConversationAccess": true
+        }
       }
     }
   },
@@ -186,6 +189,7 @@ npm test
 | 配置项 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `plugins.entries.wecom.enabled` | boolean | 是 | 启用插件 |
+| `plugins.entries.wecom.hooks.allowConversationAccess` | boolean | OpenClaw ≥ 2026.8.1 时必填 | 允许插件注册 `before_prompt_build` hook。OpenClaw 2026.8.1 起非内置插件默认被拦截该 hook（`openclaw plugins doctor` 会提示 `typed hook "before_prompt_build" blocked`），未开启时不会再向 Agent 注入回复媒体/文件（`MEDIA:` / `FILE:`）指引。可用 `openclaw config set plugins.entries.wecom.hooks.allowConversationAccess true` 开启 |
 | `channels.wecom.enabled` | boolean | 否 | 渠道开关 |
 | `channels.wecom.botId` | string | 是 | 企业微信 AI 机器人 Bot ID |
 | `channels.wecom.secret` | string | 是 | 企业微信 AI 机器人 Secret |
@@ -585,7 +589,7 @@ scripts/install-plugin.sh
 
 ### Q: 3.0 为什么不能再装在旧 OpenClaw 上？
 
-3.0 开始直接适配 OpenClaw `2026.3.23-2+` 的新版 plugin SDK 导出和媒体/runtime 约定，旧版 core 缺少这些接口。旧环境请固定使用 `2.x`。
+3.0 开始直接适配 OpenClaw `2026.3.23-2+` 的新版 plugin SDK 导出和媒体/runtime 约定，旧版 core 缺少这些接口。旧环境请固定使用 `2.x`。当前版本已在 OpenClaw `2026.6.7(-beta.1)` 和 `2026.11.4`（Node `>=24.16.0 <25 || >=26.1.0`）上验证。
 
 ### Q: 之前用的官方插件 `@wecom/wecom-openclaw-plugin`，怎么迁移？
 

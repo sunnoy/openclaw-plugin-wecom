@@ -50,9 +50,22 @@ export async function assertPathInsideSandbox(filePath, allowedRoots) {
 
   for (const root of allowedRoots) {
     const resolvedRoot = path.resolve(root);
-    // Ensure trailing separator so "/workspace-x" doesn't match "/workspace-xyz".
-    if (real === resolvedRoot || real.startsWith(resolvedRoot + path.sep)) {
-      return;
+    // Also accept the canonical root, since `real` is canonical (e.g. macOS
+    // /var -> /private/var, or a root reached through a symlink).
+    const candidates = [resolvedRoot];
+    try {
+      const realRoot = await realpath(resolvedRoot);
+      if (realRoot !== resolvedRoot) {
+        candidates.push(realRoot);
+      }
+    } catch {
+      // Root does not exist (yet); lexical comparison only.
+    }
+    for (const candidate of candidates) {
+      // Ensure trailing separator so "/workspace-x" doesn't match "/workspace-xyz".
+      if (real === candidate || real.startsWith(candidate + path.sep)) {
+        return;
+      }
     }
   }
 

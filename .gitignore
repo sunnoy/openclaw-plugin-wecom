@@ -30,3 +30,5 @@ plans/
 
 # Upstream @wecom/wecom-openclaw-plugin npm tarball extract (reference only)
 upstream/wecom-openclaw-plugin-1.0.13/
+# Local agent task notes / reports
+.agents/

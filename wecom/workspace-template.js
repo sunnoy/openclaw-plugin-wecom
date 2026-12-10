@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { logger } from "../logger.js";
 import { BOOTSTRAP_FILENAMES } from "./constants.js";
+import { hasRuntimeConfigWriter, persistRuntimeConfig } from "./openclaw-compat.js";
 import {
   getEnsureDynamicAgentWriteQueue,
   getEnsuredDynamicAgentIds,
@@ -436,7 +437,7 @@ export async function ensureDynamicAgentListed(agentId, templateDir, baseAgentId
         // gateway while replies are still streaming.
         if (!persistToConfig) {
           logger.info("WeCom: dynamic agent config persistence skipped", { agentId: normalizedId });
-        } else if (!configRuntime?.writeConfigFile) {
+        } else if (!hasRuntimeConfigWriter(configRuntime)) {
           logger.warn("WeCom: dynamic agent config persistence requested but unavailable", {
             agentId: normalizedId,
           });
@@ -455,7 +456,12 @@ export async function ensureDynamicAgentListed(agentId, templateDir, baseAgentId
             });
           } else {
             try {
-              await configRuntime.writeConfigFile(openclawConfig);
+              await persistRuntimeConfig(configRuntime, {
+                mutate: (draft) => {
+                  upsertAgentIdOnlyEntry(draft, normalizedId, baseAgentId);
+                },
+                legacyNextConfig: openclawConfig,
+              });
               logger.info("WeCom: dynamic agent persisted to config file", { agentId: normalizedId });
             } catch (writeErr) {
               logger.warn("WeCom: failed to persist dynamic agent to config file", {
