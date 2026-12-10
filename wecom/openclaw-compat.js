@@ -336,6 +336,43 @@ export async function persistRuntimeConfig(configRuntime, { mutate, legacyNextCo
   return "unavailable";
 }
 
+/**
+ * OpenClaw >= 2026.11.12 only dispatches replies for agents in the published
+ * configured roster. A dynamic agent that was just written to
+ * `agents.entries` becomes dispatchable once the hot reload publishes it, so
+ * admission can briefly fail with this error.
+ */
+export function isRuntimeOwnerNotPublishedError(error) {
+  return /runtime owner was not published/i.test(String(error?.message ?? error ?? ""));
+}
+
+/**
+ * Run `fn`, retrying while OpenClaw reports the agent's prepared runtime owner
+ * as not yet published. `canRetry` must return false once any reply output was
+ * produced so a partially delivered reply is never repeated.
+ */
+export async function retryWhileRuntimeOwnerPending(
+  fn,
+  { canRetry = () => true, maxWaitMs = 30_000, initialDelayMs = 500, maxDelayMs = 3_000, onRetry, sleep } = {},
+) {
+  const wait = sleep ?? ((ms) => new Promise((resolveDelay) => setTimeout(resolveDelay, ms)));
+  const startedAt = Date.now();
+  let delayMs = initialDelayMs;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      const elapsedMs = Date.now() - startedAt;
+      if (!isRuntimeOwnerNotPublishedError(error) || !canRetry() || elapsedMs + delayMs > maxWaitMs) {
+        throw error;
+      }
+      onRetry?.({ attempt, delayMs, error });
+      await wait(delayMs);
+      delayMs = Math.min(delayMs * 2, maxDelayMs);
+    }
+  }
+}
+
 export { resolveStateDir };
 
 export const openclawCompatTesting = {

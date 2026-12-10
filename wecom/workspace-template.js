@@ -8,16 +8,19 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { logger } from "../logger.js";
 import { BOOTSTRAP_FILENAMES } from "./constants.js";
-import { hasRuntimeConfigWriter, persistRuntimeConfig } from "./openclaw-compat.js";
+import { hasRuntimeConfigWriter, persistRuntimeConfig, resolveStateDir } from "./openclaw-compat.js";
 import {
+  getConfigBackupPath,
   getEnsureDynamicAgentWriteQueue,
   getEnsuredDynamicAgentIds,
   getOpenclawConfig,
+  getPersistedDynamicAgentIds,
   getRuntime,
+  setConfigBackupPath,
   setEnsureDynamicAgentWriteQueue,
   setOpenclawConfig,
 } from "./state.js";
@@ -404,6 +407,247 @@ export function upsertAgentIdOnlyEntry(cfg, agentId, baseAgentId) {
   return changed;
 }
 
+const INHERITABLE_AGENT_KEYS = ["model", "subagents", "tools"];
+
+function isPlainRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * OpenClaw >= 2026.11.12 freezes the runtime config and keys the agent roster
+ * by id under `agents.entries`. Agents added only in memory are never published
+ * for reply dispatch there, so dynamic agents must be persisted instead.
+ */
+export function usesPersistedAgentRoster(cfg) {
+  if (!cfg || typeof cfg !== "object") {
+    return false;
+  }
+  if (isPlainRecord(cfg.agents?.entries)) {
+    return true;
+  }
+  if (!Object.isExtensible(cfg)) {
+    return true;
+  }
+  if (cfg.agents && typeof cfg.agents === "object" && !Object.isExtensible(cfg.agents)) {
+    return true;
+  }
+  return Array.isArray(cfg.agents?.list) && Object.isFrozen(cfg.agents.list);
+}
+
+function hasRosterAgent(cfg, agentId) {
+  const entries = cfg?.agents?.entries;
+  if (isPlainRecord(entries) && Object.hasOwn(entries, agentId)) {
+    return true;
+  }
+  const list = Array.isArray(cfg?.agents?.list) ? cfg.agents.list : [];
+  return list.some((entry) => typeof entry?.id === "string" && entry.id.trim().toLowerCase() === agentId);
+}
+
+function copyInheritedAgentKeys(target, baseEntry, { onlyMissing }) {
+  let changed = false;
+  if (!isPlainRecord(baseEntry)) {
+    return changed;
+  }
+  for (const key of INHERITABLE_AGENT_KEYS) {
+    if (baseEntry[key] == null || (onlyMissing && target[key] != null)) {
+      continue;
+    }
+    target[key] = JSON.parse(JSON.stringify(baseEntry[key]));
+    changed = true;
+  }
+  return changed;
+}
+
+/**
+ * Add (or backfill) a dynamic agent in an `agents.entries` roster draft.
+ * Existing entries and unrelated config are never overwritten.
+ *
+ * When the roster grows from one agent to several, OpenClaw 2026.11.12
+ * requires `agents.ownership: "explicit"`; the previous sole agent is kept as
+ * the default owner through `agents.defaults.systemAgent.agentId` so unbound
+ * routing and ambient work behave as before.
+ */
+export function upsertAgentEntriesEntry(cfg, agentId, baseAgentId) {
+  const normalizedId = String(agentId || "")
+    .trim()
+    .toLowerCase();
+  if (!normalizedId || !cfg || typeof cfg !== "object") {
+    return false;
+  }
+  if (!isPlainRecord(cfg.agents)) {
+    cfg.agents = {};
+  }
+  const agents = cfg.agents;
+
+  // A source config that still uses the legacy array roster cannot also carry
+  // agents.entries; append there without the list-only heartbeat key.
+  if (Array.isArray(agents.list) && agents.entries === undefined) {
+    if (hasRosterAgent(cfg, normalizedId)) {
+      return false;
+    }
+    const entry = { id: normalizedId };
+    copyInheritedAgentKeys(
+      entry,
+      agents.list.find((e) => e && typeof e.id === "string" && e.id === baseAgentId),
+      { onlyMissing: false },
+    );
+    agents.list.push(entry);
+    return true;
+  }
+
+  if (!isPlainRecord(agents.entries)) {
+    agents.entries = {};
+  }
+  const entries = agents.entries;
+  const previousIds = Object.keys(entries);
+  const baseEntry = baseAgentId && Object.hasOwn(entries, baseAgentId) ? entries[baseAgentId] : undefined;
+  let changed = false;
+
+  // An empty roster means the implicit "main" agent; keep it explicit so the
+  // dynamic agent does not become the sole (default) agent.
+  if (previousIds.length === 0) {
+    entries.main = {};
+    previousIds.push("main");
+    changed = true;
+  }
+
+  if (!Object.hasOwn(entries, normalizedId)) {
+    const entry = {};
+    copyInheritedAgentKeys(entry, baseEntry, { onlyMissing: false });
+    entries[normalizedId] = entry;
+    changed = true;
+  } else if (isPlainRecord(entries[normalizedId])) {
+    changed = copyInheritedAgentKeys(entries[normalizedId], baseEntry, { onlyMissing: true }) || changed;
+  }
+
+  const hasLegacyDefaultMarker = Object.values(entries).some((e) => isPlainRecord(e) && e.default === true);
+  if (Object.keys(entries).length > 1 && agents.ownership === undefined && !hasLegacyDefaultMarker) {
+    agents.ownership = "explicit";
+    changed = true;
+    const defaults = isPlainRecord(agents.defaults) ? agents.defaults : (agents.defaults = {});
+    const systemAgentId = String(defaults.systemAgent?.agentId ?? "").trim();
+    const previousDefault = previousIds.length === 1 ? previousIds[0] : previousIds.includes("main") ? "main" : "";
+    if (!systemAgentId && previousDefault) {
+      defaults.systemAgent = { ...(isPlainRecord(defaults.systemAgent) ? defaults.systemAgent : {}), agentId: previousDefault };
+    }
+    // Under explicit ownership OpenClaw no longer treats the previous sole
+    // agent as the implicit default, so its workspace would move from
+    // agents.defaults.workspace to <defaults.workspace>/<id>. Pin the
+    // workspace it used so far.
+    const previousEntry = previousDefault ? entries[previousDefault] : undefined;
+    if (isPlainRecord(previousEntry) && !String(previousEntry.workspace ?? "").trim()) {
+      previousEntry.workspace = resolveImplicitDefaultAgentWorkspace(agents);
+    }
+  }
+
+  return changed;
+}
+
+/** Workspace OpenClaw uses for the implicit default agent (see resolveDefaultAgentWorkspaceDir). */
+function resolveImplicitDefaultAgentWorkspace(agents) {
+  const configured = String(agents?.defaults?.workspace ?? "").trim();
+  if (configured) {
+    return configured;
+  }
+  const workspaceOverride = process.env.OPENCLAW_WORKSPACE_DIR?.trim();
+  if (workspaceOverride) {
+    return resolve(expandTilde(workspaceOverride));
+  }
+  const profile = process.env.OPENCLAW_PROFILE?.trim();
+  if (!process.env.OPENCLAW_STATE_DIR?.trim() && profile && profile.toLowerCase() !== "default") {
+    return join(homedir(), `.openclaw-${profile}`, "workspace");
+  }
+  return join(resolveStateDir(), "workspace");
+}
+
+function resolveOpenclawConfigPath() {
+  const override = process.env.OPENCLAW_CONFIG_PATH?.trim();
+  return override ? resolve(expandTilde(override)) : join(resolveStateDir(), "openclaw.json");
+}
+
+/** Copy openclaw.json to a timestamped directory under the OS temp dir, once per process. */
+function backupOpenclawConfigOnce() {
+  const existing = getConfigBackupPath();
+  if (existing) {
+    return existing;
+  }
+  const configPath = resolveOpenclawConfigPath();
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const backupDir = join(tmpdir(), `wecom-openclaw-config-backup-${stamp}`);
+  mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  const backupPath = join(backupDir, "openclaw.json");
+  copyFileSync(configPath, backupPath);
+  setConfigBackupPath(backupPath);
+  logger.info("WeCom: backed up openclaw.json before persisting dynamic agents", { backupPath });
+  return backupPath;
+}
+
+function readCurrentRuntimeConfig(configRuntime) {
+  try {
+    const current = configRuntime?.current?.();
+    return current && typeof current === "object" ? current : null;
+  } catch {
+    return null;
+  }
+}
+
+async function waitForRuntimeConfigAgent(configRuntime, agentId, { timeoutMs = 10_000, intervalMs = 100 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const current = readCurrentRuntimeConfig(configRuntime);
+    if (current && hasRosterAgent(current, agentId)) {
+      return current;
+    }
+    if (Date.now() >= deadline) {
+      return null;
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, intervalMs));
+  }
+}
+
+async function persistDynamicAgentEntry({ normalizedId, baseAgentId, configRuntime, fallbackConfig }) {
+  const persistedIds = getPersistedDynamicAgentIds();
+  const currentConfig = readCurrentRuntimeConfig(configRuntime) ?? fallbackConfig;
+  if (persistedIds.has(normalizedId) || hasRosterAgent(currentConfig, normalizedId)) {
+    persistedIds.add(normalizedId);
+    return;
+  }
+  if (typeof configRuntime?.mutateConfigFile !== "function") {
+    logger.warn("WeCom: dynamic agent needs config persistence but runtime.config.mutateConfigFile is unavailable", {
+      agentId: normalizedId,
+    });
+    return;
+  }
+
+  try {
+    backupOpenclawConfigOnce();
+  } catch (err) {
+    logger.warn("WeCom: skipping dynamic agent persistence because openclaw.json backup failed", {
+      agentId: normalizedId,
+      error: err?.message || String(err),
+    });
+    return;
+  }
+
+  // "auto" lets the Gateway hot-apply the agents.* change (no restart) and
+  // publish the new agent for reply dispatch.
+  await configRuntime.mutateConfigFile({
+    afterWrite: { mode: "auto" },
+    mutate: (draft) => {
+      upsertAgentEntriesEntry(draft, normalizedId, baseAgentId);
+    },
+  });
+  persistedIds.add(normalizedId);
+  logger.info("WeCom: dynamic agent persisted to agents.entries", { agentId: normalizedId });
+
+  const refreshed = await waitForRuntimeConfigAgent(configRuntime, normalizedId);
+  if (refreshed) {
+    setOpenclawConfig(refreshed);
+  } else {
+    logger.warn("WeCom: persisted dynamic agent not yet visible in runtime config", { agentId: normalizedId });
+  }
+}
+
 export async function ensureDynamicAgentListed(agentId, templateDir, baseAgentId, options = {}) {
   const normalizedId = String(agentId || "")
     .trim()
@@ -427,9 +671,30 @@ export async function ensureDynamicAgentListed(agentId, templateDir, baseAgentId
         return;
       }
 
-      // Upsert into in-memory config so the running gateway sees it immediately.
-      const changed = upsertAgentIdOnlyEntry(openclawConfig, normalizedId, baseAgentId);
-      if (changed) {
+      // OpenClaw >= 2026.11.12: the runtime config cannot be extended in
+      // memory, so persist the agent to agents.entries regardless of
+      // persistToConfig.
+      let persistedRoster = usesPersistedAgentRoster(openclawConfig);
+      let changed = false;
+      if (!persistedRoster) {
+        try {
+          // Upsert into in-memory config so the running gateway sees it immediately.
+          changed = upsertAgentIdOnlyEntry(openclawConfig, normalizedId, baseAgentId);
+        } catch (err) {
+          if (!(err instanceof TypeError)) {
+            throw err;
+          }
+          persistedRoster = true;
+        }
+      }
+      if (persistedRoster) {
+        await persistDynamicAgentEntry({
+          normalizedId,
+          baseAgentId,
+          configRuntime,
+          fallbackConfig: openclawConfig,
+        });
+      } else if (changed) {
         logger.info("WeCom: dynamic agent added to in-memory agents.list", { agentId: normalizedId });
 
         // Persisting openclaw.json triggers the gateway config watcher. Keep

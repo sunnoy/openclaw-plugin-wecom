@@ -8,6 +8,8 @@ const runtimeState = {
   channelRuntime: null,
   ensuredDynamicAgentIds: new Set(),
   ensureDynamicAgentWriteQueue: Promise.resolve(),
+  persistedDynamicAgentIds: new Set(),
+  configBackupPath: null,
   sessionChatInfo: new Map(),
 };
 
@@ -53,6 +55,15 @@ export function getEnsureDynamicAgentWriteQueue() {
 
 export function setEnsureDynamicAgentWriteQueue(queuePromise) {
   runtimeState.ensureDynamicAgentWriteQueue = queuePromise;
+}
+export function getPersistedDynamicAgentIds() {
+  return runtimeState.persistedDynamicAgentIds;
+}
+export function getConfigBackupPath() {
+  return runtimeState.configBackupPath;
+}
+export function setConfigBackupPath(backupPath) {
+  runtimeState.configBackupPath = backupPath;
 }
 
 function normalizeSessionKey(sessionKey) {
@@ -129,6 +140,8 @@ export function resetStateForTesting() {
   runtimeState.channelRuntime = null;
   runtimeState.ensuredDynamicAgentIds = new Set();
   runtimeState.ensureDynamicAgentWriteQueue = Promise.resolve();
+  runtimeState.persistedDynamicAgentIds = new Set();
+  runtimeState.configBackupPath = null;
   runtimeState.sessionChatInfo = new Map();
   dispatchLocks.clear();
 }

@@ -24,6 +24,7 @@ import {
   shouldUseDynamicAgent,
 } from "../dynamic-agent.js";
 import { ensureDynamicAgentListed } from "./workspace-template.js";
+import { retryWhileRuntimeOwnerPending } from "./openclaw-compat.js";
 import { normalizeThinkingTags } from "../think-parser.js";
 import { MessageDeduplicator, splitTextByByteLimit } from "../utils.js";
 import { recordInboundMessage, recordOutboundActivity } from "./runtime-telemetry.js";
@@ -432,8 +433,8 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
       });
       await streamContext.run(
         { streamId, streamKey: peerId, agentId: route.agentId, accountId: account.accountId },
-        async () => {
-          await core.reply.dispatchReplyWithBufferedBlockDispatcher({
+        async () => retryWhileRuntimeOwnerPending(
+          () => core.reply.dispatchReplyWithBufferedBlockDispatcher({
             ctx: ctxPayload,
             cfg: config,
             // Disable block-streaming since Agent API replies are sent atomically
@@ -462,8 +463,18 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
                 logger.error(`[CB] ${info.kind} reply block failed: ${error.message}`);
               },
             },
-          });
-        },
+          }),
+          {
+            // Only a just-persisted dynamic agent can be waiting for publication.
+            canRetry: () =>
+              Boolean(dynamicAgentId) &&
+              route.agentId === dynamicAgentId &&
+              state.deliveryCount === 0,
+            onRetry: ({ attempt, delayMs }) => {
+              logPerf("dispatch_wait_agent_publication", { attempt, delayMs, routeAgentId: route.agentId });
+            },
+          },
+        ),
       );
 
       logPerf("dispatch_returned", {

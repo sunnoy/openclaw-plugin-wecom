@@ -9,6 +9,7 @@ import { createPersistentReqIdStore } from "./reqid-store.js";
 import { agentSendMedia, agentSendText, agentUploadMedia } from "./agent-api.js";
 import { applyOutboundSenderProtocol, resolveOutboundSenderLabel } from "./outbound-sender-protocol.js";
 import { buildCfgForDispatch } from "./cfg-for-dispatch.js";
+import { retryWhileRuntimeOwnerPending } from "./openclaw-compat.js";
 import { logger } from "../logger.js";
 import { normalizeThinkingTags } from "../think-parser.js";
 import { MessageDeduplicator } from "../utils.js";
@@ -2326,8 +2327,8 @@ async function processWsMessage({
       });
       await streamContext.run(
         { streamId, streamKey: peerId, agentId: route.agentId, accountId: account.accountId },
-        async () => {
-          await core.reply.dispatchReplyWithBufferedBlockDispatcher({
+        async () => retryWhileRuntimeOwnerPending(
+          () => core.reply.dispatchReplyWithBufferedBlockDispatcher({
             ctx: ctxPayload,
             cfg: buildCfgForDispatch(config),
             replyOptions: {
@@ -2417,8 +2418,19 @@ async function processWsMessage({
                 logger.error(`[WS] ${info.kind} reply failed: ${error.message}`);
               },
             },
-          });
-        },
+          }),
+          {
+            // Only a just-persisted dynamic agent can be waiting for publication.
+            canRetry: () =>
+              Boolean(dynamicAgentId) &&
+              route.agentId === dynamicAgentId &&
+              !state.deliverCalled &&
+              !state.reasoningText,
+            onRetry: ({ attempt, delayMs }) => {
+              logPerf("dispatch_wait_agent_publication", { attempt, delayMs, routeAgentId: route.agentId });
+            },
+          },
+        ),
       );
 
       const hasStartedStream = () => streamMessagesSent > 0 || Boolean(perfState.thinkingSentAt);
